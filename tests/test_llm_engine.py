@@ -23,11 +23,13 @@ from engines.llm_engine import (
     PROVIDERS,
     REASONING_TIMEOUTS,
     LLMEngine,
+    MoveHint,
     build_prompt,
     create_llm_engine,
     format_history,
     list_models,
     parse_move,
+    split_reason,
 )
 from engines.random_engine import RandomEngine
 
@@ -157,6 +159,60 @@ def test_garbage_three_times_falls_back_to_random_legal_move():
     assert engine.last_stats.fallback_used is True
     assert engine.last_stats.api_calls == 3
     assert len(client.calls) == 3
+
+
+# --------------------------------------------------------------------------- hints for the human player
+
+
+def test_hint_returns_move_and_reason_without_touching_game_stats():
+    engine, client = make_engine(["MOVE: g1f3\nREASON: Develops a knight and controls the center."])
+    board = chess.Board()
+    hint = engine.suggest_move(board, language="Indonesian")
+
+    assert hint == MoveHint(uci="g1f3", san="Nf3", reason="Develops a knight and controls the center.")
+    assert board.move_stack == []
+    assert engine.history == [] and engine.last_stats is None  # hints are not AI moves
+    assert engine.last_hint_stats.api_calls == 1
+    call = client.calls[0]["messages"]
+    assert "chess coach" in call[0]["content"]
+    assert "explain it in Indonesian" in call[1]["content"]
+
+
+def test_hint_reason_mentioning_other_moves_does_not_confuse_the_move():
+    reply = "**MOVE:** e2e4\n**REASON:** Better than d2d4 here; the move: Nf3 can come later."
+    engine, _ = make_engine([reply])
+    hint = engine.suggest_move(chess.Board())
+    assert hint.uci == "e2e4"
+    assert hint.reason.startswith("Better than d2d4 here")
+
+
+def test_hint_without_reason_line_still_gives_the_move():
+    engine, _ = make_engine(["MOVE: d2d4"])
+    hint = engine.suggest_move(chess.Board())
+    assert hint.uci == "d2d4" and hint.reason == ""
+
+
+def test_hint_retry_uses_hint_format():
+    engine, client = make_engine(["MOVE: e2e5\nREASON: x", "MOVE: e2e4\nREASON: Takes the center."])
+    assert engine.suggest_move(chess.Board()).uci == "e2e4"
+    assert "REASON:" in client.calls[1]["messages"][-1]["content"]
+
+
+def test_hint_never_falls_back_to_a_random_move():
+    engine, _ = make_engine(["no idea", "", "MOVE: --"])
+    assert engine.suggest_move(chess.Board()) is None
+    assert engine.last_hint_stats.api_calls == 3
+
+
+def test_hint_user_facing_error_raises():
+    engine, _ = make_engine([_status_error(openai.AuthenticationError, 401)])
+    with pytest.raises(EngineError, match="rejected the API key"):
+        engine.suggest_move(chess.Board())
+
+
+def test_split_reason():
+    assert split_reason("MOVE: e2e4\nReason = it  is\n good") == ("MOVE: e2e4\n", "it is good")
+    assert split_reason("MOVE: e2e4") == ("MOVE: e2e4", "")
 
 
 # --------------------------------------------------------------------------- response shapes

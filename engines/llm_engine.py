@@ -98,6 +98,15 @@ class MoveStats:
     fallback_used: bool = False
 
 
+@dataclass
+class MoveHint:
+    """A suggested move for the human player. Draw it as an arrow from uci[:2] to uci[2:4]."""
+
+    uci: str
+    san: str
+    reason: str
+
+
 # --------------------------------------------------------------------------- prompt
 
 
@@ -133,14 +142,50 @@ def build_prompt(board: chess.Board) -> str:
     )
 
 
-def build_correction(reply: str, reason: str, board: chess.Board) -> str:
+MOVE_FORMAT = "MOVE: <uci>"
+HINT_FORMAT = "MOVE: <uci>\nREASON: <one or two short sentences>"
+
+HINT_SYSTEM_PROMPT = (
+    "You are a friendly chess coach. You are given a chess position and the complete list of legal "
+    "moves for the player to move. Suggest the best move from that list and explain in one or two "
+    "short sentences, simple enough for a beginner, why it is good. Reply in exactly this format:\n"
+    + HINT_FORMAT
+)
+
+
+def build_hint_prompt(board: chess.Board, language: str = "English") -> str:
+    side = "White" if board.turn == chess.WHITE else "Black"
+    history = format_history(board) or "(none, this is the first move)"
+    return (
+        f"The player to move is {side}.\n"
+        f"Position (FEN): {board.fen()}\n"
+        f"Moves so far: {history}\n"
+        f"Legal moves (UCI with SAN in brackets): {_legal_moves_text(board)}\n\n"
+        f"Suggest the strongest move and explain it in {language}. Reply with exactly:\n"
+        f"MOVE: <uci>\nREASON: <one or two short sentences in {language}>"
+    )
+
+
+def build_correction(reply: str, reason: str, board: chess.Board, reply_format: str = MOVE_FORMAT) -> str:
     snippet = " ".join(reply.split())[:80] or "(empty reply)"
     legal = ", ".join(sorted(m.uci() for m in board.legal_moves))
     return (
         f"Your reply '{snippet}' was rejected: {reason}. "
         f"Choose exactly one move from this list: {legal}\n"
-        "Reply with exactly: MOVE: <uci>"
+        f"Reply with exactly:\n{reply_format}"
     )
+
+
+_REASON_RE = re.compile(r"\bREASON\b[*_\s]*[:=]", re.IGNORECASE)
+
+
+def split_reason(reply: str) -> tuple[str, str]:
+    """Split a reply into (move part, explanation). The explanation is '' when there is no REASON line."""
+    found = _REASON_RE.search(reply or "")
+    if not found:
+        return reply or "", ""
+    reason = reply[found.end():].strip().strip("*_`\"' ")
+    return reply[: found.start()], " ".join(reason.split())
 
 
 # --------------------------------------------------------------------------- parsing
@@ -319,6 +364,7 @@ class LLMEngine(Engine):
         self._rng = random.Random(seed)
         self._rate_limited_turns = 0
         self.last_stats: MoveStats | None = None
+        self.last_hint_stats: MoveStats | None = None
         self.history: list[MoveStats] = []
         if client is None:
             if not api_key or not api_key.strip():
@@ -335,12 +381,12 @@ class LLMEngine(Engine):
 
     # ---------------------------------------------------------------- API call
 
-    def _ask(self, messages: list[dict[str, str]]) -> str:
+    def _ask(self, messages: list[dict[str, str]], system: str = SYSTEM_PROMPT) -> str:
         """One Chat Completions call. SDK errors become _TransientError or EngineError."""
         try:
             resp = self._client.chat.completions.create(
                 model=self.model,
-                messages=[{"role": "system", "content": SYSTEM_PROMPT}, *messages],
+                messages=[{"role": "system", "content": system}, *messages],
                 **self.extra_params,
             )
         except TypeError as exc:  # unknown keyword in extra_params
@@ -351,38 +397,48 @@ class LLMEngine(Engine):
 
     # ---------------------------------------------------------------- main loop
 
+    def _query_move(
+        self, board: chess.Board, prompt: str, system: str, reply_format: str, stats: MoveStats
+    ) -> tuple[chess.Move | None, str, int]:
+        """Ask until the reply holds one legal move, at most max_attempts calls.
+        Returns (move or None, last reply text, number of rate-limited calls)."""
+        legal = set(board.legal_moves)
+        messages = [{"role": "user", "content": prompt}]
+        reply = ""
+        rate_limited_calls = 0
+        for attempt in range(1, self.max_attempts + 1):
+            stats.api_calls += 1
+            try:
+                reply = self._ask(messages, system)
+            except _TransientError as exc:
+                stats.transient_errors.append(str(exc))
+                rate_limited_calls += exc.rate_limited
+                log.warning("%s: transient error (attempt %d): %s", self.name, attempt, exc)
+                if attempt < self.max_attempts:
+                    time.sleep(self.backoff_s * attempt)
+                continue
+
+            move, reason = parse_move(split_reason(reply)[0], board)
+            if move is not None and move in legal:
+                return move, reply, rate_limited_calls
+            stats.invalid_replies.append(reply[:200])
+            log.info("%s: reply rejected (%s): %r", self.name, reason, reply[:80])
+            messages.append({"role": "assistant", "content": reply})
+            messages.append({"role": "user", "content": build_correction(reply, reason, board, reply_format)})
+        return None, reply, rate_limited_calls
+
     def get_move(self, board: chess.Board) -> str:
         legal = list(board.legal_moves)
         if not legal:
             raise EngineError("No legal moves: the game is already over.")
 
         stats = MoveStats(engine=self.provider, model=self.model, fen=board.fen())
-        messages = [{"role": "user", "content": build_prompt(board)}]
         started = time.perf_counter()
-        move: chess.Move | None = None
-        rate_limited_calls = 0
 
         try:
-            for attempt in range(1, self.max_attempts + 1):
-                stats.api_calls += 1
-                try:
-                    reply = self._ask(messages)
-                except _TransientError as exc:
-                    stats.transient_errors.append(str(exc))
-                    rate_limited_calls += exc.rate_limited
-                    log.warning("%s: transient error (attempt %d): %s", self.name, attempt, exc)
-                    if attempt < self.max_attempts:
-                        time.sleep(self.backoff_s * attempt)
-                    continue
-
-                move, reason = parse_move(reply, board)
-                if move is not None and move in legal:
-                    break
-                move = None
-                stats.invalid_replies.append(reply[:200])
-                log.info("%s: reply rejected (%s): %r", self.name, reason, reply[:80])
-                messages.append({"role": "assistant", "content": reply})
-                messages.append({"role": "user", "content": build_correction(reply, reason, board)})
+            move, _, rate_limited_calls = self._query_move(
+                board, build_prompt(board), SYSTEM_PROMPT, MOVE_FORMAT, stats
+            )
 
             if rate_limited_calls == self.max_attempts:
                 self._rate_limited_turns += 1
@@ -405,6 +461,29 @@ class LLMEngine(Engine):
             self.history.append(stats)
 
         return stats.move
+
+    def suggest_move(self, board: chess.Board, language: str = "English") -> MoveHint | None:
+        """Hint for a human player: the suggested move plus a short explanation in `language`.
+
+        Returns None when the model gives no valid move this time. A hint never falls back to a
+        random move, because a random suggestion would mislead the player. Problems the user has to
+        fix raise EngineError, like get_move. Hints are not counted in history/summary().
+        """
+        if not any(board.legal_moves):
+            raise EngineError("No legal moves: the game is already over.")
+        stats = MoveStats(engine=self.provider, model=self.model, fen=board.fen())
+        started = time.perf_counter()
+        try:
+            move, reply, _ = self._query_move(
+                board, build_hint_prompt(board, language), HINT_SYSTEM_PROMPT, HINT_FORMAT, stats
+            )
+            stats.move = move.uci() if move else None
+        finally:
+            stats.latency_s = round(time.perf_counter() - started, 3)
+            self.last_hint_stats = stats
+        if move is None:
+            return None
+        return MoveHint(uci=move.uci(), san=board.san(move), reason=split_reason(reply)[1][:400])
 
     def summary(self) -> dict[str, float | int]:
         """Totals over all turns (for QA / reports). `failed` = turns that ended with an EngineError."""

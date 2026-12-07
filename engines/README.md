@@ -99,6 +99,35 @@ as `EngineError`. Choose `default` for that model; `default` sends nothing.
 - LLM calls only wait on the network, so their Gradio event can safely use a high `concurrency_limit`.
 - Pass the API key from the UI straight to `create_llm_engine`. Never save it to a file or write it to a log.
 
+### Move hints for the human player
+
+A "💡 Hint" button gives the human player a suggested move plus a short explanation. The explanation
+can be in any language.
+
+```python
+import chess, chess.svg
+
+# separate engine for hints; "low" thinking: ~10 s, much more reliable than "none"
+hint_engine = create_llm_engine(provider, api_key, model=model, base_url=base_url, reasoning_effort="low")
+
+def on_hint(board):
+    try:
+        hint = hint_engine.suggest_move(board, language="Indonesian")
+    except EngineError as e:
+        gr.Warning(str(e)); return gr.update(), ""
+    if hint is None:                      # the model gave no valid move this time
+        return gr.update(), "No hint right now, try again."
+    arrow = chess.svg.Arrow(chess.parse_square(hint.uci[:2]), chess.parse_square(hint.uci[2:4]))
+    return chess.svg.board(board, arrows=[arrow]), f"💡 {hint.san}: {hint.reason}"
+```
+
+- `suggest_move` returns `MoveHint(uci, san, reason)` or `None`. It never plays a move and never
+  suggests a random move.
+- Hints are not counted in `history` / `summary()`. Their stats are in `engine.last_hint_stats`.
+- Quality depends on the thinking level. Measured on the same position with `deepseek-v4.1-flash`:
+  with `none` (~1 s) the model suggested Qxh5, which loses the queen to Rxh5. With `low` (~11 s) it
+  found dxc5, which wins a knight. Use `low` or higher for hints.
+
 ### Stats for QA
 
 - `engine.last_stats` records one turn: `latency_s`, `api_calls`, `invalid_replies`, `transient_errors`, `fallback_used`.
