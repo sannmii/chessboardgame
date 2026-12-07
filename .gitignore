@@ -1,0 +1,18 @@
+# Secrets: NEVER commit
+.env
+*.key
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Test runs & game logs
+logs/
+
+# Other parts: large datasets & Stockfish binaries (everyone downloads their own)
+data/
+dataset/
+stockfish*/
+*.exe

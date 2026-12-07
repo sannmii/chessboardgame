@@ -1,0 +1,11 @@
+# LLM engine (OpenAI-compatible Chat Completions)
+chess>=1.11
+openai>=3.60,<4
+python-dotenv>=1.0
+
+# Tests
+pytest>=8
+
+# Other parts (UI, custom AI, Stockfish) add their own dependencies below, e.g.:
+# gradio
+# torch
